@@ -1,0 +1,1 @@
+TAP ON 'K' TO OPEN PANEL

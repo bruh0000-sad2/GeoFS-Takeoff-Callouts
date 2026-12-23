@@ -1,641 +1,522 @@
-
 // ==UserScript==
-// @name         GeoFS TCAS System
+// @name         GeoFS Takeoff Callouts
 // @namespace    http://tampermonkey.net/
-// @version      2.6
-// @description  GeoFS TCAS simulator with audio, movable UI and diagnostics
-// @author       NOT AMYY
+// @version      1.6
+// @description  Automatic takeoff callouts for GeoFS — uses V1/VR/V2 from GeoFS Better MCDU when set
+// @author       You
 // @match        https://www.geo-fs.com/*
 // @match        https://geo-fs.com/*
 // @grant        none
 // ==/UserScript==
 
-(function () {
+(() => {
     "use strict";
 
-    console.log("[TCAS] GeoFS TCAS System v2.6 starting...");
+    const BASE_URL =
+        "https://bruh0000-sad2.github.io/TAKEOFF-CALLOUTS/";
 
-    // ==========================================
-    // AUDIO SETTINGS
-    // ==========================================
-
-    const AUDIO_BASE =
-        "https://bruh0000-sad2.github.io/TCAS-Audio/";
-
-    const AUDIO = {
-        traffic: "737-tcas-traffic.wav",
-        clear: "clear-of-conflict.wav",
-        descend: "descend-descend.wav",
-        increaseDescend: "increase-descend.wav",
-
-        // BOTH MAINTAIN CALLOUTS
-        crossingMaintain:
-            "maintain-vertical-speed-crossing-maintain.wav",
-
-        maintain:
-            "maintain-vertical-speed-maintain.wav",
-
-        monitor: "monitor-vertical-speed.wav",
-        climbNow: "tcas-climb-now.wav",
-        increaseClimb: "tcas-increase-climb-fixed.wav",
-
-        testPass: "tcas-test-pass.wav",
-        testFail: "tcas-test-fail.wav"
+    const SOUNDS = {
+        v1: "v1.wav",
+        rotate: "rotate.wav",
+        v2: "v2.wav",
+        positiveClimb: "Positive%20Climb.wav"
     };
 
-    const TEST_SEQUENCE = [
-        "traffic",
-        "monitor",
-        "descend",
-        "increaseDescend",
-        "maintain",
-        "crossingMaintain",
-        "climbNow",
-        "increaseClimb",
-        "clear"
-    ];
-
-    // ==========================================
-    // SETTINGS
-    // ==========================================
-
-    const SETTINGS = {
-        enabled: true,
-        testRunning: false,
-        alertDistance: 5,
-        criticalDistance: 2,
-        alertAltitude: 1200,
-        criticalAltitude: 600,
-        updateInterval: 1000
+    const PROFILES = {
+        jet:       { v1: 125, rotate: 135, v2: 145 },
+        turboprop: { v1: 90, rotate: 100, v2: 110 },
+        prop:      { v1: 55, rotate: 65, v2: 75 },
+        default:   { v1: 100, rotate: 110, v2: 120 }
     };
 
-    let currentAudio = null;
-    let currentTestName = null;
-    let testCancelled = false;
-    let lastAlert = "";
-    let lastAlertTime = 0;
+    let enabled = true;
+    let panel;
+    let selectedProfile = "default";
+    let lastCallout = "";
+    let airborne = false;
+    let climbTimer = null;
+    let takeoffAltitude = null;
+    let audioQueue = Promise.resolve();
+    let lastMcduSpeeds = null;
 
-    // ==========================================
-    // AUDIO FUNCTIONS
-    // ==========================================
+    const audioCache = new Map();
 
-    function audioURL(name) {
-        return AUDIO_BASE + AUDIO[name];
+    function log(...args) {
+        console.log("[Takeoff Callouts]", ...args);
     }
 
-    function stopAudio() {
-        if (currentAudio) {
-            currentAudio.pause();
-            currentAudio.currentTime = 0;
-            currentAudio = null;
+    function updateStatus(message) {
+        const status = panel?.querySelector("#tc-status");
+        if (status) status.textContent = message;
+    }
+
+    function updateMcduHint() {
+        const el = panel?.querySelector("#tc-mcdu");
+        if (!el) return;
+        const s = getMcduSpeeds();
+        if (s && (s.v1 != null || s.rotate != null || s.v2 != null)) {
+            el.textContent =
+                "MCDU speeds: V1 " + (s.v1 ?? "—") +
+                "  VR " + (s.rotate ?? "—") +
+                "  V2 " + (s.v2 ?? "—");
+            el.style.color = "#7CFF9A";
+        } else {
+            el.textContent = "MCDU speeds: not set (using profile)";
+            el.style.color = "#999";
         }
     }
 
-    function play(name) {
-        if (!AUDIO[name]) {
-            console.error("[TCAS] Unknown audio:", name);
-            return;
-        }
+    /**
+     * Speeds published by GeoFS Better MCDU (PERF TAKE OFF page).
+     * window.GeoFSTakeoffSpeeds = { v1, rotate|vr, v2, source, updatedAt }
+     */
+    function getMcduSpeeds() {
+        const src =
+            window.GeoFSTakeoffSpeeds ||
+            window.geofsMcduTakeoffSpeeds ||
+            (window.geofsMcdu && typeof window.geofsMcdu.getTakeoffSpeeds === "function"
+                ? window.geofsMcdu.getTakeoffSpeeds()
+                : null);
 
-        stopAudio();
+        if (!src) return null;
 
-        const sound = new Audio(audioURL(name));
-        currentAudio = sound;
+        const v1 = toSpeed(src.v1);
+        const rotate = toSpeed(src.rotate != null ? src.rotate : src.vr);
+        const v2 = toSpeed(src.v2);
 
-        sound.play().catch(error => {
-            console.error(
-                "[TCAS] AUDIO PLAYBACK FAILED:",
-                AUDIO[name],
-                error
-            );
-
-            if (currentAudio === sound) {
-                currentAudio = null;
-            }
-
-            setStatus("AUDIO FAILED: " + AUDIO[name]);
-        });
-
-        sound.addEventListener("ended", () => {
-            if (currentAudio === sound) {
-                currentAudio = null;
-            }
-        });
-
-        sound.addEventListener("error", () => {
-            console.error(
-                "[TCAS] FAILED AUDIO:",
-                name,
-                sound.error
-            );
-
-            if (currentAudio === sound) {
-                currentAudio = null;
-            }
-
-            setStatus("AUDIO FAILED: " + AUDIO[name]);
-        });
+        if (v1 == null && rotate == null && v2 == null) return null;
+        return { v1, rotate, v2 };
     }
 
-    function preloadAudio() {
-        Object.keys(AUDIO).forEach(name => {
-            const sound = new Audio();
-            sound.src = audioURL(name);
-            sound.preload = "auto";
-            sound.load();
-        });
-
-        console.log("[TCAS] Audio preload complete.");
+    function toSpeed(v) {
+        if (v == null || v === "") return null;
+        const n = Number(v);
+        return Number.isFinite(n) && n >= 30 && n <= 250 ? n : null;
     }
 
-    // ==========================================
-    // TEST AUDIO PLAYBACK
-    // ==========================================
-
-    function playTestSound(name) {
-        return new Promise((resolve, reject) => {
-            const sound = new Audio(audioURL(name));
-            let finished = false;
-
-            currentAudio = sound;
-
-            const timeout = setTimeout(() => {
-                fail(new Error("Audio playback timed out."));
-            }, 30000);
-
-            function cleanup() {
-                clearTimeout(timeout);
-                sound.removeEventListener("ended", success);
-                sound.removeEventListener("error", onError);
-
-                if (currentAudio === sound) {
-                    currentAudio = null;
-                }
-            }
-
-            function success() {
-                if (finished) return;
-                finished = true;
-                cleanup();
-                resolve();
-            }
-
-            function fail(error) {
-                if (finished) return;
-                finished = true;
-
-                sound.pause();
-                cleanup();
-                reject(error);
-            }
-
-            function onError() {
-                fail(new Error(
-                    "Audio loading/decoding error. Code: " +
-                    (sound.error ? sound.error.code : "unknown")
-                ));
-            }
-
-            sound.addEventListener("ended", success);
-            sound.addEventListener("error", onError);
-
-            sound.play().catch(fail);
-        });
-    }
-
-    async function runTest() {
-        if (SETTINGS.testRunning) return;
-
-        SETTINGS.testRunning = true;
-        testCancelled = false;
-
-        testButton.disabled = true;
-        setStatus("TCAS TEST STARTING...");
-
-        console.log("[TCAS] Starting audio test.");
-
-        try {
-            for (const name of TEST_SEQUENCE) {
-                if (testCancelled) {
-                    throw new Error("Test cancelled.");
-                }
-
-                currentTestName = name;
-
-                setStatus("PLAYING: " + AUDIO[name]);
-
-                console.log(
-                    "[TCAS] TEST AUDIO:",
-                    AUDIO[name]
-                );
-
-                await playTestSound(name);
-
-                await new Promise(resolve =>
-                    setTimeout(resolve, 350)
-                );
-            }
-
-            currentTestName = null;
-            setStatus("TCAS TEST PASSED");
-
-            console.log("[TCAS] TEST PASSED.");
-
-            play("testPass");
-
-        } catch (error) {
-            console.error(
-                "[TCAS] FAILED AUDIO:",
-                currentTestName,
-                error
-            );
-
-            currentTestName = null;
-            stopAudio();
-
-            setStatus(
-                "FAILED: " +
-                (AUDIO[currentTestName] || "TEST AUDIO")
-            );
-
-            play("testFail");
-
-        } finally {
-            SETTINGS.testRunning = false;
-            testButton.disabled = false;
-        }
-    }
-
-    // ==========================================
-    // GEOFS AIRCRAFT DATA
-    // ==========================================
-
-    function getOwnAircraft() {
-        return window.geofs?.aircraft?.instance || null;
-    }
-
-    function getOwnPosition() {
-        const aircraft = getOwnAircraft();
-
-        if (!aircraft) return null;
-
-        if (typeof aircraft.getCoordinates === "function") {
-            return aircraft.getCoordinates();
-        }
-
-        return aircraft.llaLocation ||
-            aircraft.lla ||
-            aircraft.coordinates ||
-            null;
+    function getAircraft() {
+        return window.geofs?.aircraft?.instance;
     }
 
     function isOnGround() {
-        const aircraft = getOwnAircraft();
-
+        const aircraft = getAircraft();
         if (!aircraft) return false;
-
-        return aircraft.groundContact === true ||
-            aircraft.isOnGround === true;
+        if (typeof aircraft.groundContact === "boolean") {
+            return aircraft.groundContact;
+        }
+        if (typeof aircraft.isOnGround === "boolean") {
+            return aircraft.isOnGround;
+        }
+        return false;
     }
 
-    function getTraffic() {
-        const multiplayer = window.multiplayer;
+    function getSpeedKnots() {
+        const aircraft = getAircraft();
+        if (!aircraft) return null;
 
-        if (!multiplayer) return [];
+        const candidates = [
+            aircraft.trueAirSpeed,
+            aircraft.airspeed,
+            aircraft.speed,
+            aircraft.groundSpeed,
+            aircraft.velocity,
+            aircraft.speedKts
+        ];
 
-        return multiplayer.visibleUsers ||
-            multiplayer.users ||
-            [];
-    }
-
-    // ==========================================
-    // DISTANCE CALCULATIONS
-    // ==========================================
-
-    function toRadians(value) {
-        return value * Math.PI / 180;
-    }
-
-    function distanceNM(a, b) {
-        if (!a || !b) return Infinity;
-
-        const lat1 = Number(a[0]);
-        const lon1 = Number(a[1]);
-        const lat2 = Number(b[0]);
-        const lon2 = Number(b[1]);
-
-        if (![lat1, lon1, lat2, lon2].every(Number.isFinite)) {
-            return Infinity;
+        for (const value of candidates) {
+            if (typeof value === "number" && Number.isFinite(value)) {
+                return value <= 180 ? value * 1.94384 : value;
+            }
         }
 
-        const dLat = toRadians(lat2 - lat1);
-        const dLon = toRadians(lon2 - lon1);
+        // GeoFS animation values (often KIAS)
+        const anim = window.geofs?.animation?.values;
+        if (anim) {
+            for (const key of ["kias", "airSpeed", "groundSpeedKnt"]) {
+                const v = anim[key];
+                if (typeof v === "number" && Number.isFinite(v) && v > 0) {
+                    return v;
+                }
+            }
+        }
 
-        const value =
-            Math.sin(dLat / 2) ** 2 +
-            Math.cos(toRadians(lat1)) *
-            Math.cos(toRadians(lat2)) *
-            Math.sin(dLon / 2) ** 2;
-
-        const distance =
-            2 * 3440.065 *
-            Math.atan2(
-                Math.sqrt(value),
-                Math.sqrt(1 - value)
-            );
-
-        return distance;
+        return null;
     }
 
-    function getAltitude(position) {
-        if (!position) return 0;
-        return Number(position[2]) || 0;
+    function getAltitude() {
+        const aircraft = getAircraft();
+        if (!aircraft) return null;
+
+        const altitude =
+            aircraft.llaLocation?.[2] ??
+            aircraft.altitude ??
+            aircraft.position?.[2];
+
+        return typeof altitude === "number" ? altitude : null;
     }
 
-    // ==========================================
-    // TRAFFIC DETECTION
-    // ==========================================
+    function getAircraftProfile() {
+        const name = (
+            document.title + " " +
+            (getAircraft()?.name || "")
+        ).toLowerCase();
 
-    function getTrafficPosition(user) {
-        return user?.lastUpdate?.co ||
-            user?.referencePoint?.lla ||
-            user?.llaLocation ||
-            user?.coordinates ||
-            null;
+        if (/airbus|boeing|jet|737|747|a320|a330|a350/.test(name))
+            return "jet";
+
+        if (/dash|atr|turboprop|king air/.test(name))
+            return "turboprop";
+
+        if (/cessna|piper|prop|bonanza/.test(name))
+            return "prop";
+
+        return selectedProfile;
     }
 
-    function getNearestTraffic() {
-        const ownPosition = getOwnPosition();
+    /** Prefer MCDU PERF speeds when all required values exist; else profile. */
+    function getActiveSpeeds() {
+        const mcdu = getMcduSpeeds();
+        const profile = PROFILES[getAircraftProfile()] || PROFILES.default;
 
-        if (!ownPosition) return null;
+        if (!mcdu) {
+            return { ...profile, source: "profile" };
+        }
 
-        let nearest = null;
+        // Use MCDU value when set, otherwise fall back to profile for that field
+        return {
+            v1: mcdu.v1 != null ? mcdu.v1 : profile.v1,
+            rotate: mcdu.rotate != null ? mcdu.rotate : profile.rotate,
+            v2: mcdu.v2 != null ? mcdu.v2 : profile.v2,
+            source: "mcdu+profile"
+        };
+    }
 
-        for (const user of getTraffic()) {
-            const trafficPosition = getTrafficPosition(user);
+    function playAudio(name) {
+        audioQueue = audioQueue.then(async () => {
+            const file = SOUNDS[name];
+            if (!file) throw new Error("Unknown audio: " + name);
 
-            if (!trafficPosition) continue;
+            const url = BASE_URL + file;
+            let blobURL = audioCache.get(name);
 
-            const distance =
-                distanceNM(ownPosition, trafficPosition);
+            if (!blobURL) {
+                const response = await fetch(url, {
+                    cache: "no-store"
+                });
 
-            const altitudeDifference = Math.abs(
-                getAltitude(ownPosition) -
-                getAltitude(trafficPosition)
-            );
+                if (!response.ok) {
+                    throw new Error(
+                        "HTTP " + response.status + ": " + file
+                    );
+                }
 
-            if (!nearest || distance < nearest.distance) {
-                nearest = {
-                    distance,
-                    altitudeDifference
+                const blob = await response.blob();
+
+                if (!blob.size) {
+                    throw new Error("Empty audio file: " + file);
+                }
+
+                blobURL = URL.createObjectURL(blob);
+                audioCache.set(name, blobURL);
+            }
+
+            await new Promise((resolve, reject) => {
+                const audio = new Audio(blobURL);
+                const timeout = setTimeout(() => {
+                    audio.pause();
+                    reject(new Error("Audio timeout: " + file));
+                }, 15000);
+
+                audio.onended = () => {
+                    clearTimeout(timeout);
+                    resolve();
                 };
-            }
-        }
 
-        return nearest;
+                audio.onerror = () => {
+                    clearTimeout(timeout);
+                    reject(new Error(
+                        "Audio failed: " + file +
+                        " | Code: " +
+                        (audio.error?.code ?? "unknown")
+                    ));
+                };
+
+                audio.play().catch(error => {
+                    clearTimeout(timeout);
+                    reject(error);
+                });
+            });
+        }).catch(error => {
+            log("Playback error:", error);
+            updateStatus("Audio error — check console");
+            throw error;
+        });
+
+        return audioQueue;
     }
 
-    // ==========================================
-    // TCAS SIMULATOR LOGIC
-    // ==========================================
+    function callout(name, label) {
+        lastCallout = name;
+        updateStatus(label);
+        playAudio(name);
+    }
 
-    function processTCAS() {
-        if (!SETTINGS.enabled) {
-            setStatus("TCAS DISABLED");
+    function resetTakeoff() {
+        lastCallout = "";
+        airborne = false;
+        takeoffAltitude = null;
+
+        if (climbTimer) {
+            clearTimeout(climbTimer);
+            climbTimer = null;
+        }
+
+        updateStatus("Ready for takeoff");
+        updateMcduHint();
+        log("Takeoff reset.");
+    }
+
+    function testAudio() {
+        updateStatus("Testing audio...");
+        audioQueue = Promise.resolve();
+
+        playAudio("v1")
+            .then(() => playAudio("rotate"))
+            .then(() => playAudio("v2"))
+            .then(() => playAudio("positiveClimb"))
+            .then(() => {
+                updateStatus("Audio test passed");
+                log("Audio test passed.");
+            })
+            .catch(error => {
+                updateStatus("Audio test failed");
+                log("Test failed:", error);
+            });
+    }
+
+    function update() {
+        updateMcduHint();
+
+        if (!enabled) return;
+
+        const aircraft = getAircraft();
+        if (!aircraft) return;
+
+        const ground = isOnGround();
+        const speed = getSpeedKnots();
+
+        // AIRBORNE: never trigger V1, ROTATE or V2.
+        if (!ground) {
+            if (!airborne) {
+                airborne = true;
+                takeoffAltitude = getAltitude();
+
+                climbTimer = setTimeout(() => {
+                    if (!enabled || isOnGround()) return;
+
+                    const altitude = getAltitude();
+
+                    if (
+                        altitude !== null &&
+                        takeoffAltitude !== null &&
+                        altitude > takeoffAltitude &&
+                        lastCallout !== "positiveClimb"
+                    ) {
+                        callout(
+                            "positiveClimb",
+                            "POSITIVE CLIMB"
+                        );
+                    }
+                }, 1500);
+            }
+
             return;
         }
 
-        if (isOnGround()) {
-            setStatus("TCAS GROUND INHIBIT");
-            lastAlert = "";
+        // GROUND ONLY: V1, ROTATE and V2.
+        if (speed === null) return;
+
+        const profile = getActiveSpeeds();
+
+        if (speed >= profile.v1 && lastCallout === "") {
+            callout("v1", "V1 (" + profile.v1 + ")");
             return;
         }
-
-        const traffic = getNearestTraffic();
-
-        if (!traffic) {
-            setStatus("TCAS STANDBY");
-            return;
-        }
-
-        const {
-            distance,
-            altitudeDifference
-        } = traffic;
 
         if (
-            distance > SETTINGS.alertDistance ||
-            altitudeDifference > SETTINGS.alertAltitude
+            speed >= profile.rotate &&
+            lastCallout === "v1"
         ) {
-            if (lastAlert !== "clear") {
-                lastAlert = "clear";
-                setStatus("CLEAR OF CONFLICT");
-                play("clear");
-            }
+            callout("rotate", "ROTATE (" + profile.rotate + ")");
             return;
         }
 
         if (
-            distance <= SETTINGS.criticalDistance &&
-            altitudeDifference <= SETTINGS.criticalAltitude
+            speed >= profile.v2 &&
+            lastCallout === "rotate"
         ) {
-            if (lastAlert !== "descend") {
-                lastAlert = "descend";
-                setStatus("TRAFFIC ALERT: DESCEND");
-                play("descend");
-            }
+            callout("v2", "V2 (" + profile.v2 + ")");
             return;
         }
-
-        if (lastAlert !== "traffic") {
-            lastAlert = "traffic";
-            setStatus("TRAFFIC DETECTED");
-            play("traffic");
-        }
     }
 
-    // ==========================================
-    // USER INTERFACE
-    // ==========================================
+    function createPanel() {
+        panel = document.createElement("div");
 
-    const panel = document.createElement("div");
+        panel.innerHTML = `
+            <div id="tc-header">
+                <b>TAKEOFF CALLOUTS</b>
+                <span id="tc-close" style="cursor:pointer">✕</span>
+            </div>
 
-    panel.id = "geofs-tcas-panel";
+            <div style="padding:12px">
+                <div id="tc-status">Ready for takeoff</div>
+                <div id="tc-mcdu" style="margin-top:6px;font-size:11px;color:#999">MCDU speeds: not set</div>
 
-    panel.style.cssText = `
-        position: fixed;
-        top: 120px;
-        right: 30px;
-        width: 270px;
-        background: #101820;
-        color: white;
-        border: 2px solid #00aaff;
-        border-radius: 10px;
-        z-index: 999999;
-        font-family: Arial, sans-serif;
-        padding: 12px;
-        display: none;
-        box-shadow: 0 4px 15px rgba(0,0,0,.5);
-    `;
+                <label>Aircraft profile (fallback)</label>
+                <select id="tc-profile">
+                    <option value="default">Default</option>
+                    <option value="jet">Jet</option>
+                    <option value="turboprop">Turboprop</option>
+                    <option value="prop">Propeller</option>
+                </select>
 
-    panel.innerHTML = `
-        <div id="tcas-header" style="
-            cursor: move;
-            font-size: 17px;
-            font-weight: bold;
-            padding: 5px;
-            margin-bottom: 10px;
-            background: #172b3a;
-            border-radius: 5px;
-        ">
-            GEOFS TCAS SYSTEM
-            <span style="float:right;">✈</span>
-        </div>
+                <button id="tc-toggle">Disable system</button>
+                <button id="tc-test">TEST AUDIO</button>
+                <button id="tc-reset">RESET TAKEOFF</button>
 
-        <div id="tcas-status" style="
-            background: #202d38;
-            padding: 10px;
-            border-radius: 5px;
-            margin-bottom: 10px;
-            font-weight: bold;
-            font-size: 13px;
-        ">
-            TCAS INITIALIZING...
-        </div>
+                <small>Press K to open/close. V1/VR/V2 from Better MCDU PERF page override the profile when set.</small>
+            </div>
+        `;
 
-        <button id="tcas-toggle" style="
-            width:100%;
-            padding:9px;
-            margin-bottom:7px;
-            cursor:pointer;
-        ">DISABLE TCAS</button>
+        Object.assign(panel.style, {
+            position: "fixed",
+            top: "120px",
+            left: "30px",
+            width: "250px",
+            background: "#171717",
+            color: "white",
+            border: "1px solid #555",
+            borderRadius: "8px",
+            zIndex: "999999",
+            fontFamily: "Arial, sans-serif",
+            fontSize: "13px",
+            display: "none",
+            boxShadow: "0 4px 15px #0008"
+        });
 
-        <button id="tcas-test" style="
-            width:100%;
-            padding:9px;
-            cursor:pointer;
-        ">RUN TCAS TEST</button>
+        const header = panel.querySelector("#tc-header");
 
-        <div style="
-            font-size:10px;
-            text-align:center;
-            color:#aaa;
-            margin-top:10px;
-        ">
-            SIMULATION ONLY · PRESS T TO TOGGLE
-        </div>
-    `;
+        Object.assign(header.style, {
+            padding: "10px",
+            background: "#292929",
+            cursor: "move",
+            display: "flex",
+            justifyContent: "space-between"
+        });
 
-    document.body.appendChild(panel);
+        panel.querySelectorAll("button, select").forEach(element => {
+            Object.assign(element.style, {
+                width: "100%",
+                marginTop: "8px",
+                padding: "7px",
+                cursor: "pointer"
+            });
+        });
 
-    const statusElement =
-        panel.querySelector("#tcas-status");
+        panel.querySelector("label").style.display = "block";
+        panel.querySelector("label").style.marginTop = "12px";
 
-    const toggleButton =
-        panel.querySelector("#tcas-toggle");
+        document.body.appendChild(panel);
 
-    const testButton =
-        panel.querySelector("#tcas-test");
+        panel.querySelector("#tc-close").onclick = () => {
+            panel.style.display = "none";
+        };
 
-    function setStatus(message) {
-        statusElement.textContent = message;
-    }
+        panel.querySelector("#tc-profile").onchange = event => {
+            selectedProfile = event.target.value;
+            resetTakeoff();
+        };
 
-    toggleButton.addEventListener("click", () => {
-        SETTINGS.enabled = !SETTINGS.enabled;
+        panel.querySelector("#tc-toggle").onclick = event => {
+            enabled = !enabled;
 
-        toggleButton.textContent = SETTINGS.enabled
-            ? "DISABLE TCAS"
-            : "ENABLE TCAS";
+            event.target.textContent = enabled
+                ? "Disable system"
+                : "Enable system";
 
-        setStatus(
-            SETTINGS.enabled
-                ? "TCAS ENABLED"
-                : "TCAS DISABLED"
-        );
+            if (!enabled) resetTakeoff();
 
-        lastAlert = "";
-    });
-
-    testButton.addEventListener("click", runTest);
-
-    // ==========================================
-    // MOVABLE PANEL
-    // ==========================================
-
-    const header = panel.querySelector("#tcas-header");
-
-    let dragging = false;
-    let dragOffsetX = 0;
-    let dragOffsetY = 0;
-
-    header.addEventListener("mousedown", event => {
-        dragging = true;
-
-        const rect = panel.getBoundingClientRect();
-
-        dragOffsetX = event.clientX - rect.left;
-        dragOffsetY = event.clientY - rect.top;
-
-        panel.style.right = "auto";
-    });
-
-    document.addEventListener("mousemove", event => {
-        if (!dragging) return;
-
-        panel.style.left =
-            (event.clientX - dragOffsetX) + "px";
-
-        panel.style.top =
-            (event.clientY - dragOffsetY) + "px";
-    });
-
-    document.addEventListener("mouseup", () => {
-        dragging = false;
-    });
-
-    // ==========================================
-    // T KEY TOGGLE
-    // ==========================================
-
-    document.addEventListener("keydown", event => {
-        const target = event.target;
-
-        const typing =
-            target &&
-            (
-                target.tagName === "INPUT" ||
-                target.tagName === "TEXTAREA" ||
-                target.isContentEditable
+            updateStatus(
+                enabled ? "System enabled" : "System disabled"
             );
+        };
 
-        if (
-            event.key.toLowerCase() === "t" &&
-            !typing &&
-            !event.ctrlKey &&
-            !event.altKey &&
-            !event.metaKey
-        ) {
+        panel.querySelector("#tc-test").onclick = testAudio;
+        panel.querySelector("#tc-reset").onclick = resetTakeoff;
+
+        let dragging = false;
+        let offsetX = 0;
+        let offsetY = 0;
+
+        header.addEventListener("mousedown", event => {
+            if (event.target.id === "tc-close") return;
+
+            dragging = true;
+            offsetX = event.clientX - panel.offsetLeft;
+            offsetY = event.clientY - panel.offsetTop;
+        });
+
+        document.addEventListener("mousemove", event => {
+            if (!dragging) return;
+
+            panel.style.left =
+                event.clientX - offsetX + "px";
+
+            panel.style.top =
+                event.clientY - offsetY + "px";
+        });
+
+        document.addEventListener("mouseup", () => {
+            dragging = false;
+        });
+    }
+
+    function start() {
+        createPanel();
+
+        document.addEventListener("keydown", event => {
+            if (event.code !== "KeyK") return;
+
+            if (
+                event.target instanceof HTMLInputElement ||
+                event.target instanceof HTMLSelectElement ||
+                event.target instanceof HTMLTextAreaElement
+            ) return;
+
             panel.style.display =
                 panel.style.display === "none"
                     ? "block"
                     : "none";
-        }
-    });
+        });
 
-    // ==========================================
-    // STARTUP
-    // ==========================================
+        // Live updates when MCDU publishes new speeds
+        window.addEventListener("geofs-mcdu-speeds", (e) => {
+            lastMcduSpeeds = e.detail;
+            updateMcduHint();
+            log("MCDU speeds updated:", e.detail);
+        });
 
-    preloadAudio();
+        setInterval(update, 100);
 
-    setStatus("TCAS READY");
+        log("Loaded v1.6. Press K to open the panel.");
+        log("Reads V1/VR/V2 from window.GeoFSTakeoffSpeeds (Better MCDU).");
+        log("Audio folder:", BASE_URL);
+    }
 
-    setInterval(
-        processTCAS,
-        SETTINGS.updateInterval
-    );
-
-    console.log("[TCAS] GeoFS TCAS System v2.6 loaded.");
-
+    if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", start);
+    } else {
+        start();
+    }
 })();
